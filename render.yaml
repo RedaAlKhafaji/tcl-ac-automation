@@ -1,3 +1,8 @@
+# Fill only the variables for the SENSOR_MODE you choose; leave the others blank.
+#   tuya    -> TUYA_ACCESS_ID, TUYA_ACCESS_SECRET, TUYA_DEVICE_ID (TUYA_ENDPOINT, TUYA_PING_CODE optional)
+#   webhook -> WEBHOOK_SECRET (WEBHOOK_MAX_AGE_S recommended; heartbeat senders also WEBHOOK_STALE_ACTION=off)
+#   lan_ping is not supported on Render: it cannot reach your home network.
+# SEASON_PRESET=custom also needs GRID_ON_WORK_MODE and GRID_ON_TEMP.
 services:
   - type: web
     name: tcl-ac-automation
@@ -9,6 +14,12 @@ services:
     envVars:
       - key: SENSOR_MODE
         value: "tuya"
+      - key: TCL_EMAIL
+        sync: false
+      - key: TCL_PASSWORD
+        sync: false
+      - key: TCL_DEVICE_IDS
+        sync: false
       - key: TUYA_ACCESS_ID
         sync: false
       - key: TUYA_ACCESS_SECRET
@@ -17,18 +28,22 @@ services:
         sync: false
       - key: TUYA_ENDPOINT
         value: "https://openapi.tuyaus.com"
+      - key: TUYA_PING_CODE
+        value: "switch_1"
       - key: WEBHOOK_SECRET
         sync: false
+      - key: WEBHOOK_MAX_AGE_S
+        value: "0"
+      - key: WEBHOOK_STALE_ACTION
+        value: "uncertain"
       - key: DASHBOARD_TOKEN
-        sync: false
-      - key: TCL_EMAIL
-        sync: false
-      - key: TCL_PASSWORD
-        sync: false
-      - key: TCL_DEVICE_IDS
         sync: false
       - key: SEASON_PRESET
         value: "winter"
+      - key: GRID_ON_WORK_MODE
+        sync: false
+      - key: GRID_ON_TEMP
+        sync: false
       - key: GRID_OFF_ACTION
         value: "off"
       - key: GRID_OFF_GENERATOR_MODE

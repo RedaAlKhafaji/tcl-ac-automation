@@ -23,7 +23,8 @@ MODE_NAMES = {0: "Auto", 1: "Cool", 2: "Dry", 3: "Fan", 4: "Heat"}
 SEASON_PRESETS = {
     "winter": {"workMode": 4, "targetTemperature": 30, "verticalDirection": 1, "horizontalDirection": 1, "turbo": 1},
     "summer": {"workMode": 1, "targetTemperature": 24, "verticalDirection": 1, "horizontalDirection": 1, "turbo": 1},
-    "custom": {"workMode": 4, "targetTemperature": 30, "verticalDirection": 1, "horizontalDirection": 1, "turbo": 1},
+    # custom has no mode or temperature of its own: GRID_ON_WORK_MODE and GRID_ON_TEMP are required.
+    "custom": {"workMode": None, "targetTemperature": None, "verticalDirection": 1, "horizontalDirection": 1, "turbo": 1},
 }
 
 HTTP_TIMEOUT = (10, 20)
@@ -31,6 +32,16 @@ CLOCK_SKEW_S = 5
 CREDS_MAX_AGE_S = 3000
 LOGIN_BACKOFF_MAX_S = 1800
 MAX_REQUEST_BODY_BYTES = 4096
+HTTP_HANDLER_TIMEOUT_S = 15
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
 
 AWS_CLIENT_OPTIONS = {
     "connect_timeout": 10,
@@ -77,7 +88,7 @@ def _env_int(env, name, default):
     try:
         return int(raw.strip())
     except ValueError:
-        raise ValueError(f"Environment variable {name} must be an integer, got: {raw!r}")
+        raise ValueError(f"Environment variable {name} must be an integer, got: {raw!r}") from None
 
 
 def _env_bool(env, name, default):
@@ -135,6 +146,11 @@ class AppConfig:
 
         self.webhook_secret = env.get("WEBHOOK_SECRET", "").strip()
         self.webhook_max_age_s = _env_int(env, "WEBHOOK_MAX_AGE_S", 0)
+        self.webhook_stale_action = env.get("WEBHOOK_STALE_ACTION", "uncertain").strip().lower()
+        if self.webhook_stale_action not in ("uncertain", "off"):
+            raise ValueError(f"WEBHOOK_STALE_ACTION must be 'uncertain' or 'off', got: {self.webhook_stale_action!r}")
+        if self.webhook_stale_action == "off" and self.webhook_max_age_s <= 0:
+            raise ValueError("WEBHOOK_STALE_ACTION=off requires WEBHOOK_MAX_AGE_S greater than 0.")
 
         self.sensor_host = env.get("SENSOR_HOST", "").strip()
         self.sensor_port = _env_int(env, "SENSOR_PORT", 80)
@@ -169,6 +185,10 @@ class AppConfig:
         on_swing_h = _env_int(env, "GRID_ON_SWING_H", preset["horizontalDirection"])
         on_gen_mode = _env_int(env, "GRID_ON_GENERATOR_MODE", 0)
         on_turbo = _env_int(env, "GRID_ON_TURBO", preset["turbo"])
+        if on_mode is None or on_temp is None:
+            raise ValueError("SEASON_PRESET=custom requires GRID_ON_WORK_MODE and GRID_ON_TEMP to be set.")
+        if on_mode not in MODE_NAMES:
+            raise ValueError(f"GRID_ON_WORK_MODE must be one of 0-4 (0=Auto, 1=Cool, 2=Dry, 3=Fan, 4=Heat), got: {on_mode}")
 
         self.grid_on_state = {
             "powerSwitch": 1,
@@ -247,6 +267,7 @@ class AppState:
         self._uncertain_since = None
         self._webhook_grid = None
         self._webhook_updated_at = None
+        self._started_at = time.time()
         self._ac_snapshots = []
 
     def tick(self):
@@ -279,6 +300,11 @@ class AppState:
             if max_age_s > 0 and (time.time() - self._webhook_updated_at) > max_age_s:
                 return None
             return self._webhook_grid
+
+    def webhook_silent_for(self):
+        """Seconds since the last webhook, or since startup if none has arrived yet."""
+        with self._lock:
+            return time.time() - (self._webhook_updated_at or self._started_at)
 
     def update_grid(self, is_online):
         with self._lock:
@@ -432,13 +458,25 @@ def _extract_bearer(header_value):
     return ""
 
 
+class PayloadTooLarge(ValueError):
+    pass
+
+
 def make_http_handler(config, state):
     class GuardHandler(BaseHTTPRequestHandler):
+        # Drops slow or idle clients so they cannot tie up server threads.
+        timeout = HTTP_HANDLER_TIMEOUT_S
+
+        def _send_security_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
+
         def _send_bytes(self, status, body, content_type, head_only=False):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -454,9 +492,11 @@ def make_http_handler(config, state):
             try:
                 length = int(raw_len)
             except ValueError:
+                raise ValueError("Invalid Content-Length") from None
+            if length < 0:
                 raise ValueError("Invalid Content-Length")
-            if length < 0 or length > MAX_REQUEST_BODY_BYTES:
-                raise ValueError("Request body too large")
+            if length > MAX_REQUEST_BODY_BYTES:
+                raise PayloadTooLarge("Request body too large")
             return self.rfile.read(length) if length else b""
 
         def _handle_read(self, head_only):
@@ -487,6 +527,9 @@ def make_http_handler(config, state):
             path = self.path.split("?", 1)[0]
             try:
                 raw_body = self._read_body()
+            except PayloadTooLarge as e:
+                self._send_json(413, {"error": str(e)})
+                return
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
                 return
@@ -545,6 +588,7 @@ def make_http_handler(config, state):
                     self.send_response(303)
                     self.send_header("Location", "/")
                     self.send_header("Content-Length", "0")
+                    self._send_security_headers()
                     self.end_headers()
                     return
                 self._send_json(200, {"status": "ok", "paused": paused})
@@ -584,7 +628,7 @@ def _tcl_json(method, url, tls_verify, **kwargs):
     try:
         return resp.json()
     except ValueError:
-        raise RuntimeError(f"TCL returned non-JSON (HTTP {resp.status_code}) from {url}")
+        raise RuntimeError(f"TCL returned non-JSON (HTTP {resp.status_code}) from {url}") from None
 
 
 def _loggable(resp):
@@ -865,7 +909,12 @@ def probe_lan_host(host, port, timeout=3):
 
 def read_grid_status(config, state, tuya_api, last_known_state):
     if config.sensor_mode == "webhook":
-        return state.get_webhook_grid(config.webhook_max_age_s)
+        reading = state.get_webhook_grid(config.webhook_max_age_s)
+        # Heartbeat senders live on grid power: silence past the max age is the outage signal.
+        if reading is None and config.webhook_stale_action == "off" and state.webhook_silent_for() > config.webhook_max_age_s:
+            logging.warning(f"No webhook for over {config.webhook_max_age_s}s — heartbeat lost, treating grid as OFF.")
+            return False
+        return reading
 
     if config.sensor_mode == "lan_ping":
         is_online = probe_lan_host(config.sensor_host, config.sensor_port)
@@ -1002,8 +1051,18 @@ class ACController:
 
 def main():
     load_dotenv()
-    config = AppConfig()
+    try:
+        config = AppConfig()
+    except ValueError as e:
+        raise SystemExit(f"Configuration error: {e}") from None
     config.validate_required()
+
+    if config.sensor_mode == "webhook" and config.webhook_max_age_s == 0:
+        logging.warning(
+            "WEBHOOK_MAX_AGE_S=0: the last webhook reading never expires. If your sender goes silent "
+            "(dead phone, lost Wi-Fi), the guard keeps acting on that old reading. Make the sender repeat "
+            "its state every few minutes and set WEBHOOK_MAX_AGE_S to about 3x that interval."
+        )
 
     if not config.tcl_tls_verify or not config.iot_tls_verify:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1023,7 +1082,10 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", config.port), handler_cls)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=run_watchdog, args=(config, state), daemon=True).start()
-    logging.info(f"HTTP server listening on 0.0.0.0:{config.port} (mode={config.sensor_mode}, ACs={len(config.tcl_device_ids)})")
+    logging.info(
+        f"HTTP server listening on 0.0.0.0:{config.port} "
+        f"(mode={config.sensor_mode}, ACs={len(config.tcl_device_ids)})"
+    )
 
     tcl_cloud = TCLCloud(config)
     tuya_api = create_tuya_api(config) if config.sensor_mode == "tuya" else None
