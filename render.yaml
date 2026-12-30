@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: tcl-ac-automation
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: SENSOR_MODE
+        value: "tuya"
+      - key: TUYA_ACCESS_ID
+        sync: false
+      - key: TUYA_ACCESS_SECRET
+        sync: false
+      - key: TUYA_DEVICE_ID
+        sync: false
+      - key: TUYA_ENDPOINT
+        value: "https://openapi.tuyaus.com"
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: DASHBOARD_TOKEN
+        sync: false
+      - key: TCL_EMAIL
+        sync: false
+      - key: TCL_PASSWORD
+        sync: false
+      - key: TCL_DEVICE_IDS
+        sync: false
+      - key: SEASON_PRESET
+        value: "winter"
+      - key: GRID_OFF_ACTION
+        value: "off"
+      - key: GRID_OFF_GENERATOR_MODE
+        value: "2"
+      - key: DRY_RUN
+        value: "1"
