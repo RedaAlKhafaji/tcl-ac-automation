@@ -59,7 +59,8 @@ class TestTCLGridGuard(unittest.TestCase):
 
     def test_controller_skips_redundant_and_verifies(self):
         cfg = app.AppConfig({"SEASON_PRESET": "winter", "GRID_OFF_ACTION": "off"})
-        cloud = FakeCloud({"reported": {"powerSwitch": 1, "workMode": 4, "targetTemperature": 30, "generatorMode": 0}, "last_reported_ts": time.time()})
+        on_state = {"powerSwitch": 1, "workMode": 4, "targetTemperature": 30, "generatorMode": 0}
+        cloud = FakeCloud({"reported": on_state, "last_reported_ts": time.time()})
         ctrl = app.ACController(cloud, cfg, "dev-1", "AC 1")
         ctrl.set_target(True)
         ctrl.reconcile()
